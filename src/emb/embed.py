@@ -320,7 +320,10 @@ class EmbeddingEngine:
             entry.content_hash = compute_content_hash(entry.text)
             cached = cache.get(entry.content_hash)
             if cached is not None:
-                entry.embedding = cached
+                # A float32 row, 3 KB at 768 dimensions. As a Python list a vector takes
+                # about 25 KB, and every entry holds one until the generation is written:
+                # 5 GB for 200,000 entries.
+                entry.embedding = np.asarray(cached, dtype=np.float32)
             else:
                 needs_embedding.append(entry)
 
@@ -361,7 +364,7 @@ class EmbeddingEngine:
                 embeddings = self._embed_adaptive(texts)
 
             for i, entry in enumerate(batch):
-                entry.embedding = embeddings[i]
+                entry.embedding = np.asarray(embeddings[i], dtype=np.float32)
                 cache.put(entry.content_hash, embeddings[i])
 
             done = batch_end
