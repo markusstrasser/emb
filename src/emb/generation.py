@@ -5,6 +5,8 @@ A lane root contains immutable generations and one small activation pointer::
     lane/
       generations/<generation-id>/{generation.json,entries.jsonl,embeddings.npy}
       current.json
+      fts/<generation-id>.sqlite    (derived: the active generation's keyword index,
+                                     written by its first hybrid search; safe to delete)
 
 ``generation.json`` is the only metadata authority.  Writers stage beside the
 final generation, validate the complete payload, rename it atomically, and only
