@@ -224,9 +224,14 @@ class SearchEngine:
             db.close()  # damaged, or not this generation's: rebuilt below
         building = None
         if path is not None:
-            path.parent.mkdir(parents=True, exist_ok=True)
-            building = path.with_name(f'.{path.stem}.{os.getpid()}.building')
-            building.unlink(missing_ok=True)
+            try:
+                path.parent.mkdir(parents=True, exist_ok=True)
+            except OSError:
+                pass
+            # A lane that cannot be written (a read-only volume) keeps the index in memory.
+            if os.access(path.parent, os.W_OK):
+                building = path.with_name(f'.{path.stem}.{os.getpid()}.building')
+                building.unlink(missing_ok=True)
         db = sqlite3.connect(':memory:' if building is None else str(building),
                              check_same_thread=False)
         cur = db.cursor()

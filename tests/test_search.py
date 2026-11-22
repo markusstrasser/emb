@@ -753,6 +753,18 @@ def test_a_generations_keyword_index_is_built_once_and_kept(tmp_path):
     assert [p.name for p in kept.parent.iterdir()] == ['g2.sqlite']
 
 
+def test_a_lane_that_cannot_be_written_still_searches(tmp_path):
+    _lane(tmp_path, 'g1', ['ratio clipping', 'gardening'])
+    kept = tmp_path / 'fts'
+    kept.mkdir()
+    kept.chmod(0o555)
+    try:
+        assert [i for i, _ in SearchEngine(tmp_path)._bm25_search('clipping')] == [0]
+        assert list(kept.iterdir()) == []
+    finally:
+        kept.chmod(0o755)
+
+
 def test_dates_are_parsed_only_when_a_search_reads_them():
     from emb.schema import Entry
     entries = [Entry(id='old', text='x', date='2020-01-01'), Entry(id='new', text='x', date='2026-06-01')]
