@@ -411,6 +411,23 @@ def test_fts5_safe_query():
     assert SearchEngine._fts5_safe_query('single') == '"single"'
 
 
+def test_any_term_gives_a_sentence_query_a_keyword_leg():
+    from emb.schema import Entry
+    assert SearchEngine._fts5_safe_query('hello world', any_term=True) == '"hello" OR "world"'
+    assert SearchEngine._fts5_safe_query('cat AND dog', any_term=True) == '"cat" AND "dog"'
+    entries = [Entry(id='named', text='RIPO clips the ratio by the old probability', source='a'),
+               Entry(id='other', text='a note on gardening', source='a')]
+    engine = SearchEngine.from_data(entries, np.eye(2, 4, dtype=np.float32), {'embedding_model': 'test'})
+    sentence = 'what does RIPO change about trust regions'
+    assert engine._bm25_search(sentence) == []
+    assert [i for i, _ in engine._bm25_search(sentence, any_term=True)] == [0]
+    # the dense leg prefers the other entry; the keyword leg lifts the named one
+    engine._encode_query = lambda q: np.array([0.4, 0.6, 0, 0], dtype=np.float32)
+    assert engine.search(sentence, hybrid=True)[0]['id'] == 'other'
+    ranked = engine.search(sentence, hybrid=True, any_term=True, provenance=True)
+    assert ranked[0]['id'] == 'named'
+
+
 def test_metadata_model_name(tmp_path):
     """Engine should pick up model name from index metadata."""
     path = _make_index([

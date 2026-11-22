@@ -211,8 +211,12 @@ class SearchEngine:
         self._fts_db.commit()
 
     @staticmethod
-    def _fts5_safe_query(query: str) -> str:
-        """Make a query safe for FTS5 MATCH, preserving AND/OR/NOT operators."""
+    def _fts5_safe_query(query: str, any_term: bool = False) -> str:
+        """Make a query safe for FTS5 MATCH, preserving AND/OR/NOT operators.
+
+        FTS5 joins bare terms with AND, so a sentence matches only a document holding every
+        word of it. `any_term` joins them with OR instead (BM25 still ranks by the rare terms
+        matched); a query that carries its own operators is left as written."""
         tokens = query.split()
         if not tokens:
             return ''
@@ -228,10 +232,13 @@ class SearchEngine:
                 cleaned = ''.join(c for c in t if c not in FTS5_SPECIAL)
                 if cleaned:
                     safe_tokens.append(f'"{cleaned}"')
+        if any_term and not FTS5_OPERATORS.intersection(safe_tokens):
+            return ' OR '.join(safe_tokens)
         return ' '.join(safe_tokens)
 
     def _bm25_search(self, query: str, limit: int = 200,
-                     valid_rowids: Optional[Set[int]] = None) -> List[Tuple[int, float]]:
+                     valid_rowids: Optional[Set[int]] = None,
+                     any_term: bool = False) -> List[Tuple[int, float]]:
         """BM25 search via FTS5. Returns (index, score) tuples.
 
         When `valid_rowids` is given, the filter is pushed INTO the FTS query so the
@@ -245,7 +252,7 @@ class SearchEngine:
         the SAME index space as `valid`. So `rowid IN (valid_rowids)` filters correctly.
         """
         self._ensure_fts_index()
-        safe = self._fts5_safe_query(query)
+        safe = self._fts5_safe_query(query, any_term=any_term)
         if not safe:
             return []
         cur = self._fts_db.cursor()
@@ -381,6 +388,7 @@ class SearchEngine:
         rerank: bool = False,
         fusion: str = 'rrf',
         convex_alpha: float = 0.5,
+        any_term: bool = False,
         # Extension points
         entry_filter: Optional[Callable] = None,
         dedup_key: Optional[Callable] = None,
@@ -394,6 +402,9 @@ class SearchEngine:
                 (score-based: convex_alpha*dense + (1-alpha)*bm25, each min-max
                 normalized over candidates). Only applies when hybrid=True.
             convex_alpha: weight on the dense leg for convex fusion (default 0.5).
+            any_term: the BM25 leg matches a document holding any query term, not all
+                of them. Use it for sentence or paragraph queries, whose BM25 leg is
+                otherwise empty. Only applies when hybrid=True.
             entry_filter: Optional callable(entry) -> bool for custom filtering.
             dedup_key: Optional callable(result_dict) -> Optional[str] for dedup grouping.
             post_processors: List of callable(query, results, valid_indices) -> results.
@@ -433,7 +444,8 @@ class SearchEngine:
             # would be filtered out (BM25 starvation). Dense already pre-filters exactly.
             is_filtered = bool(sources) or entry_filter is not None or since is not None or min_similarity > 0
             valid_rowids = valid if (is_filtered and len(valid) < len(self.entries)) else None
-            bm25_results = self._bm25_search(query, limit=200, valid_rowids=valid_rowids)
+            bm25_results = self._bm25_search(query, limit=200, valid_rowids=valid_rowids,
+                                             any_term=any_term)
             rank = 0
             for idx, score in bm25_results:
                 if idx in valid:

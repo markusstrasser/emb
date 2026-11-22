@@ -140,6 +140,7 @@ def search(
     top_k: int = typer.Option(10, "--top-k", "-k", help="Number of results"),
     sources: Optional[str] = typer.Option(None, "--sources", "-s", help="Comma-separated source filter"),
     hybrid: bool = typer.Option(False, "--hybrid", help="Enable BM25+dense hybrid (RRF)"),
+    any_term: bool = typer.Option(False, "--any-term", help="With --hybrid: BM25 matches any query term, for sentence queries"),
     fusion: str = typer.Option("rrf", "--fusion", help="Hybrid fusion: rrf or convex"),
     convex_alpha: float = typer.Option(0.5, "--convex-alpha", help="Dense weight for convex fusion (0-1)"),
     rerank: bool = typer.Option(False, "--rerank", help="Cross-encoder reranking"),
@@ -172,7 +173,7 @@ def search(
     results = engine.search(
         query, top_k=top_k, sources=source_set,
         hybrid=hybrid, rerank=rerank, freshness_weight=fresh,
-        fusion=fusion, convex_alpha=convex_alpha,
+        fusion=fusion, convex_alpha=convex_alpha, any_term=any_term,
     )
 
     if json_output:
