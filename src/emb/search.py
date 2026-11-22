@@ -241,15 +241,19 @@ class SearchEngine:
                      any_term: bool = False) -> List[Tuple[int, float]]:
         """BM25 search via FTS5. Returns (index, score) tuples.
 
-        When `valid_rowids` is given, the filter is pushed INTO the FTS query so the
-        LIMIT counts only rows that survive filtering. Without this, a narrow source
-        filter starves the BM25 leg — top-200 corpus-wide hits might contain only a
-        handful of matching rows, while the dense leg sees every matching row. This
-        is the one real truncation surface in hybrid search (dense pre-filters exactly).
+        When `valid_rowids` is given, the limit counts only rows that survive the
+        filter. Without this, a narrow source filter starves the BM25 leg — top-200
+        corpus-wide hits might contain only a handful of matching rows, while the dense
+        leg sees every matching row. This is the one real truncation surface in hybrid
+        search (dense pre-filters exactly).
+
+        The filter is applied here, to the matches read in rank order, and not in the
+        SQL: as `rowid IN (...)` SQLite ran one FTS lookup per allowed row, 121 s for
+        12,000 rows on a 154,484-entry index where the unfiltered query takes 0.2 s.
 
         Invariant (load-bearing for valid_rowids): FTS rowid == the entry's enumerate
         index in self.entries (see _ensure_fts_index, which inserts rowid=i), which is
-        the SAME index space as `valid`. So `rowid IN (valid_rowids)` filters correctly.
+        the SAME index space as `valid`.
         """
         self._ensure_fts_index()
         safe = self._fts5_safe_query(query, any_term=any_term)
@@ -258,13 +262,16 @@ class SearchEngine:
         cur = self._fts_db.cursor()
         try:
             if valid_rowids is not None:
-                # json_each avoids SQLite's bound-parameter ceiling for large filter sets.
-                rows = cur.execute('''
+                rows = []
+                for row in cur.execute('''
                     SELECT rowid, bm25(fts_entries, 10.0, 1.0, 0.0) as score
-                    FROM fts_entries
-                    WHERE fts_entries MATCH ? AND rowid IN (SELECT value FROM json_each(?))
-                    ORDER BY score LIMIT ?
-                ''', (safe, json.dumps(list(valid_rowids)), limit)).fetchall()
+                    FROM fts_entries WHERE fts_entries MATCH ?
+                    ORDER BY score
+                ''', (safe,)):
+                    if row[0] in valid_rowids:
+                        rows.append(row)
+                        if len(rows) >= limit:
+                            break
             else:
                 rows = cur.execute('''
                     SELECT rowid, bm25(fts_entries, 10.0, 1.0, 0.0) as score

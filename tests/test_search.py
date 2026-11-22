@@ -180,6 +180,36 @@ def test_bm25_pushdown_no_starvation(tmp_path):
     assert res2[0]['provenance']['bm25_rank'] is not None
 
 
+def test_filtered_keyword_leg_costs_what_the_unfiltered_one_does():
+    """A source filter must not make the keyword leg slower than the unfiltered query.
+
+    As `rowid IN (SELECT value FROM json_each(?))` SQLite looked each allowed row up in the
+    FTS index on its own: on a 154,484-entry index a 21-term query took 0.2 s unfiltered,
+    3.5 s with 500 allowed rows and 121 s with 12,000 (2026-11-23)."""
+    import random
+    import time
+    from emb.schema import Entry
+    rng = random.Random(0)
+    vocab = [f'w{i}' for i in range(400)]
+    entries = [Entry(id=str(i), text=' '.join(rng.choices(vocab, k=40)), source='ab'[i % 2])
+               for i in range(6000)]
+    engine = SearchEngine.from_data(entries, np.zeros((6000, 4), dtype=np.float32),
+                                    {'embedding_model': 'test'})
+    query = ' '.join(vocab[:20])
+    allowed = {i for i, e in enumerate(entries) if e.source == 'a'}
+    every = engine._bm25_search(query, limit=6000, any_term=True)  # also builds the index
+    start = time.perf_counter()
+    engine._bm25_search(query, any_term=True)
+    plain_seconds = time.perf_counter() - start
+    start = time.perf_counter()
+    kept = engine._bm25_search(query, valid_rowids=allowed, any_term=True)
+    kept_seconds = time.perf_counter() - start
+    # the same answer: the best 200 allowed rows, in rank order (scores, since ties may swap)
+    assert all(i in allowed for i, _ in kept)
+    assert [s for _, s in kept] == [s for i, s in every if i in allowed][:200]
+    assert kept_seconds < 10 * plain_seconds + 0.05, (kept_seconds, plain_seconds)
+
+
 def test_convex_fusion_runs_and_orders(tmp_path):
     path = _make_index([
         {'id': 'keyword', 'text': 'quantum entanglement', 'embedding': [0, 1, 0, 0]},
