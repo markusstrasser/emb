@@ -296,13 +296,17 @@ class EmbeddingEngine:
         cache: Optional[EmbeddingCache] = None,
         checkpoint_dir: Optional[Path] = None,
         checkpoint_interval: int = 256,
+        checkpoint_seconds: float = 60.0,
     ) -> List[Entry]:
         """Embed entries with caching and checkpointing.
 
         - Computes content_hash for each entry
         - Reuses cached embeddings where available
         - Embeds remaining in batches
-        - Checkpoints cache periodically
+        - Checkpoints the cache once `checkpoint_interval` new entries are done and
+          `checkpoint_seconds` have passed since the last save. A save rewrites the whole
+          cache, so by count alone a 200,000-entry cache was written out (600 MB) every
+          256 entries: some 230 GB of writes over one run.
         - Handles Ctrl+C (saves cache before exit)
 
         Returns entries with embedding field populated.
@@ -333,6 +337,7 @@ class EmbeddingEngine:
 
         start_time = time.time()
         last_checkpoint = 0
+        last_save = start_time
         interrupted = False
 
         def _handle_interrupt(signum, frame):
@@ -365,9 +370,11 @@ class EmbeddingEngine:
             eta = (total - done) / rate if rate > 0 else 0
             print(f"  [{done}/{total}] {rate:.1f}/s, ETA {eta/60:.1f}m", flush=True)
 
-            if checkpoint_dir and (done - last_checkpoint) >= checkpoint_interval:
+            if (checkpoint_dir and (done - last_checkpoint) >= checkpoint_interval
+                    and time.time() - last_save >= checkpoint_seconds):
                 cache.save(checkpoint_dir)
                 last_checkpoint = done
+                last_save = time.time()
 
             if interrupted:
                 break

@@ -159,6 +159,26 @@ def test_embed_entries_checkpoint(tmp_path):
     assert (checkpoint_dir / "index.json").exists()
     assert (checkpoint_dir / "vectors.npy").exists()
 
+
+def test_checkpoints_wait_for_the_clock(tmp_path):
+    """A save rewrites the whole cache, so the count alone must not trigger one."""
+    import numpy as np
+
+    def run(seconds: float) -> int:
+        engine = EmbeddingEngine(dim=4, batch_size=2)
+        engine._st_model = MagicMock()
+        engine._st_model.encode.return_value = np.array([[1, 0, 0, 0], [0, 1, 0, 0]], dtype=np.float32)
+        cache = EmbeddingCache(dim=4)
+        cache.save = MagicMock()
+        entries = [Entry(id=f"e{i}", text=f"text {i}") for i in range(10)]
+        engine.embed_entries(entries, cache=cache, checkpoint_dir=tmp_path, checkpoint_interval=2,
+                             checkpoint_seconds=seconds)
+        return cache.save.call_count
+
+    assert run(0) == 6, "five batches and the final save"
+    assert run(60) == 1, "inside the minute only the final save"
+
+
 def test_text_truncation():
     engine = EmbeddingEngine(dim=4, max_chars=10)
     mock_model = MagicMock()
