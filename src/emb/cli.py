@@ -150,6 +150,7 @@ def search(
     json_output: bool = typer.Option(False, "--json", help="Output as JSON"),
     cag: bool = typer.Option(False, "--cag", help="CAG mode: skip embeddings, span Gemini over raw text"),
     cag_model: Optional[str] = typer.Option(None, "--cag-model", help="Gemini model for CAG (default: gemini-3.1-flash-lite-preview)"),
+    batch: Optional[Path] = typer.Option(None, "--batch", help='Run several searches on one load of the index: a JSON file (or - for stdin) holding a list of {"query", "top_k", "sources"}; prints a JSON list of result lists in that order'),
 ):
     """Search an index."""
     if cag:
@@ -162,6 +163,24 @@ def search(
 
     if interactive:
         _interactive_loop(engine)
+        return
+
+    if batch is not None:
+        # Loading an index and its model dominates one search (15 s of 16 on 154,484
+        # entries, 2026-11-23), so a caller with several queries sends them together.
+        specs = json.loads(sys.stdin.read() if str(batch) == "-" else batch.read_text())
+        answers = []
+        for spec in specs:
+            names = spec.get("sources")
+            if isinstance(names, str):
+                names = [s.strip() for s in names.split(",")]
+            answers.append(engine.search(
+                spec["query"], top_k=spec.get("top_k", top_k),
+                sources=set(names) if names else None,
+                hybrid=hybrid, rerank=rerank, freshness_weight=fresh,
+                fusion=fusion, convex_alpha=convex_alpha, any_term=any_term,
+            ))
+        print(json.dumps(answers, indent=2, default=str))
         return
 
     if not query:

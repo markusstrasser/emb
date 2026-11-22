@@ -20,6 +20,14 @@ emb embed input.jsonl -o my_index/
 emb search my_index/ "your query"
 emb search my_index/ "your query" --hybrid --rerank -k 20
 
+# A sentence or paragraph as the query: the keyword half matches any of its words
+emb search my_index/ "a paragraph describing the problem" --hybrid --any-term
+
+# Several searches on one load of the index (loading is most of a search's time);
+# prints one result list per query, in order
+echo '[{"query": "first", "top_k": 15}, {"query": "second", "sources": "notes,docs"}]' \
+  | emb search my_index/ --batch - --hybrid
+
 # Interactive search REPL
 emb search my_index/ --interactive
 

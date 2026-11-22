@@ -279,3 +279,35 @@ def test_pairs_fuzzy_writes_marked_jsonl(tmp_path):
     assert {rec['id_1'], rec['id_2']} == {'a', 'b'}
     assert rec['score_type'] == 'fuzzy_token_set_ratio_0_100'
     assert rec['similarity'] >= 90.0  # 0-100 scale, not 0-1
+
+
+def test_search_batch_answers_each_query_on_one_load(tmp_path, monkeypatch):
+    """`--batch` runs every query in one process, each with its own top_k and sources."""
+    import numpy as np
+    from emb.search import SearchEngine
+    idx = tmp_path / "test.json"
+    idx.write_text(json.dumps({
+        'metadata': {'embedding_model': 'test-model'},
+        'entries': [
+            {'id': 'paper', 'text': 'clipping the policy ratio', 'source': 'arxiv', 'embedding': [1, 0, 0, 0]},
+            {'id': 'post', 'text': 'a thread on the policy ratio', 'source': 'bookmark', 'embedding': [0, 1, 0, 0]},
+            {'id': 'other', 'text': 'gardening', 'source': 'arxiv', 'embedding': [0, 0, 1, 0]},
+        ],
+    }))
+    loads = []
+    init = SearchEngine.__init__
+    monkeypatch.setattr(SearchEngine, "__init__", lambda self, *a, **k: (loads.append(1), init(self, *a, **k))[1])
+    monkeypatch.setattr(SearchEngine, "_encode_query", lambda self, q: np.array([1, 1, 0, 0], dtype=np.float32))
+    specs = tmp_path / "specs.json"
+    specs.write_text(json.dumps([
+        {"query": "policy ratio", "top_k": 1, "sources": "arxiv"},
+        {"query": "policy ratio", "sources": ["bookmark"]},
+        {"query": "policy ratio"},
+    ]))
+    result = runner.invoke(app, ["search", str(idx), "--batch", str(specs), "--hybrid", "-k", "2"])
+    assert result.exit_code == 0, result.output
+    first, second, third = json.loads(result.output)
+    assert [r['id'] for r in first] == ['paper']
+    assert [r['id'] for r in second] == ['post']
+    assert len(third) == 2 and {r['id'] for r in third} == {'paper', 'post'}
+    assert len(loads) == 1
