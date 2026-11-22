@@ -659,7 +659,13 @@ def write_generation(
         raise ManifestValidationError("lane must be nonblank")
     if parent_generation is not None:
         _validate_generation_id(parent_generation)
-    raw_entries = [_entry_dict(entry) for entry in entries]
+    # embeddings.npy is the one copy of the vectors. An entry that still carries its vector
+    # (the CLI's do) would write it again as JSON text: 17 KB a row at 768 dimensions, six
+    # times the matrix, and every reader parsed it on each load.
+    raw_entries = [
+        {key: value for key, value in _entry_dict(entry).items() if key != "embedding"}
+        for entry in entries
+    ]
     ids, source_counts = _validate_raw_entries(raw_entries)
     matrix = np.asarray(embeddings)
     if matrix.ndim != 2:

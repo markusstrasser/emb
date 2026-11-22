@@ -118,6 +118,28 @@ def test_write_read_and_manifest_is_sole_authority(tmp_path):
     }
 
 
+def test_vectors_are_stored_once(tmp_path):
+    vectors = _vectors()
+    entries = _entries()
+    for entry, vector in zip(entries, vectors):
+        entry.embedding = vector.tolist()  # as `emb embed` hands them over
+    generation = write_generation(
+        tmp_path,
+        entries,
+        vectors,
+        generation_id="g1",
+        lane="text",
+        embedding_model="test-model",
+        recipes=[_recipe()],
+        generator={"app_git_commit": "app-sha", "emb_git_commit": "emb-sha", "generator_version": "test-v1"},
+    )
+    rows = [json.loads(line) for line in (generation.path / "entries.jsonl").read_text().splitlines()]
+    assert all("embedding" not in row for row in rows)
+    read_entries, embeddings, _ = read_generation(tmp_path)
+    assert [entry.id for entry in read_entries] == ["a-1", "a-2"]
+    np.testing.assert_allclose(embeddings, vectors)
+
+
 def test_active_manifest_status_read_does_not_load_payloads(tmp_path):
     generation = _write(tmp_path)
     (generation.path / "embeddings.npy").unlink()
