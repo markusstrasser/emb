@@ -713,3 +713,51 @@ def test_neighbor_index_basic():
     neighbors = idx.expand([0], entries, {0, 1, 2})
     assert 1 in neighbors  # same conv
     assert 2 not in neighbors  # different conv
+
+
+def _lane(root, generation_id, texts):
+    """An activated generation holding one entry per text."""
+    from emb.generation import default_text_recipe, write_generation
+    from emb.schema import Entry
+    entries = [Entry(id=f'e{i}', text=t, source='notes') for i, t in enumerate(texts)]
+    write_generation(
+        root, entries, np.eye(len(texts), 4, dtype=np.float32),
+        generation_id=generation_id, lane='text', embedding_model='test-model',
+        recipes=[default_text_recipe('test-model', 4)],
+        source_manifest={'fingerprints': {'notes': generation_id}},
+        generator={'app_git_commit': 'a', 'emb_git_commit': 'e', 'generator_version': 't'},
+    )
+
+
+def test_a_generations_keyword_index_is_built_once_and_kept(tmp_path):
+    """Each search of a generation rebuilt its FTS index in memory: 4.7 s on 154,484 entries."""
+    _lane(tmp_path, 'g1', ['ratio clipping', 'gardening'])
+    first = SearchEngine(tmp_path)
+    assert [i for i, _ in first._bm25_search('clipping')] == [0]
+    kept = tmp_path / 'fts' / 'g1.sqlite'
+    built = kept.stat().st_mtime_ns
+    assert [p.name for p in kept.parent.iterdir()] == ['g1.sqlite']  # no half-built file left
+
+    again = SearchEngine(tmp_path)
+    again.entries = [None, None]  # a rebuild would read them and fail
+    assert [i for i, _ in again._bm25_search('clipping')] == [0]
+    assert kept.stat().st_mtime_ns == built
+
+    # a file that is not this generation's index is rebuilt, never searched
+    kept.write_bytes(b'not a database')
+    assert [i for i, _ in SearchEngine(tmp_path)._bm25_search('gardening')] == [1]
+
+    # the next generation gets its own index and the old one goes
+    _lane(tmp_path, 'g2', ['gardening', 'ratio clipping', 'a third'])
+    assert [i for i, _ in SearchEngine(tmp_path)._bm25_search('clipping')] == [1]
+    assert [p.name for p in kept.parent.iterdir()] == ['g2.sqlite']
+
+
+def test_dates_are_parsed_only_when_a_search_reads_them():
+    from emb.schema import Entry
+    entries = [Entry(id='old', text='x', date='2020-01-01'), Entry(id='new', text='x', date='2026-06-01')]
+    engine = SearchEngine.from_data(entries, np.eye(2, 4, dtype=np.float32), {'embedding_model': 'test'})
+    engine._encode_query = lambda q: np.array([1, 1, 0, 0], dtype=np.float32)
+    assert len(engine.search('x')) == 2
+    assert engine._dates is None
+    assert [r['id'] for r in engine.search('x', since=datetime(2025, 1, 1))] == ['new']

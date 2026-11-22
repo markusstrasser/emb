@@ -1,6 +1,7 @@
 """Search engine with dense + BM25 + RRF + reranking + freshness."""
 import json
 import math
+import os
 import sqlite3
 import numpy as np
 from pathlib import Path
@@ -116,10 +117,12 @@ class SearchEngine:
     def __init__(self, index_path: Path, source_half_lives: Optional[Dict[str, Optional[float]]] = None):
         index_path = Path(index_path)
 
+        fts_path = None
         if index_path.is_dir():
             if (index_path / "current.json").exists():
                 from emb.generation import read_generation
                 entries, embeddings, metadata = read_generation(index_path)
+                fts_path = index_path / "fts" / f"{metadata['generation_id']}.sqlite"
             else:
                 # Pre-generation split format, retained for offline conversion.
                 from emb.index import read_index
@@ -135,6 +138,7 @@ class SearchEngine:
             metadata = data.get('metadata', {})
 
         self._init_common(entries, embeddings, metadata, source_half_lives)
+        self._fts_path = fts_path
 
     @classmethod
     def from_data(cls, entries: List[Entry], embeddings: np.ndarray,
@@ -152,25 +156,34 @@ class SearchEngine:
         self.metadata = metadata
         self._source_half_lives = source_half_lives
 
-        # Pre-parse dates
-        self._parsed_dates = []
-        for entry in self.entries:
-            parsed = None
-            if entry.date:
-                try:
-                    parsed = date_parser.parse(str(entry.date), fuzzy=True)
-                    if parsed.tzinfo is not None:
-                        parsed = parsed.replace(tzinfo=None)
-                except Exception:
-                    pass
-            self._parsed_dates.append(parsed)
+        self._dates = None  # lazy, see _parsed_dates
 
         # Model config from index metadata
         self._model_name = self.metadata.get('embedding_model', 'Alibaba-NLP/gte-modernbert-base')
         self._embedding_model = None  # lazy
         self._fts_db = None  # lazy
+        self._fts_path = None  # set for a generation: where its FTS index is kept
         self._reranker = None  # lazy
         self._reranker_model = None  # set by _get_reranker; None when tests inject a mock
+
+    @property
+    def _parsed_dates(self) -> List[Optional[datetime]]:
+        """Each entry's date, parsed on first use: only `since`, freshness and the date
+        sort read it, and parsing 154,484 dates took 1.5 s of every search (2026-11-23)."""
+        if self._dates is None:
+            dates = []
+            for entry in self.entries:
+                parsed = None
+                if entry.date:
+                    try:
+                        parsed = date_parser.parse(str(entry.date), fuzzy=True)
+                        if parsed.tzinfo is not None:
+                            parsed = parsed.replace(tzinfo=None)
+                    except Exception:
+                        pass
+                dates.append(parsed)
+            self._dates = dates
+        return self._dates
 
     def _encode_query(self, query: str) -> np.ndarray:
         """Encode query string to embedding vector via the SAME backend that built
@@ -191,11 +204,32 @@ class SearchEngine:
         return np.array(vec, dtype=np.float32)
 
     def _ensure_fts_index(self):
-        """Build FTS5 index lazily."""
+        """Open the FTS5 index, building it on first use.
+
+        A generation never changes, so its index is built once and kept beside it at
+        `<lane>/fts/<generation id>.sqlite` (building took 4.7 s of every search on
+        154,484 entries, 2026-11-23). Any other index is built in memory."""
         if self._fts_db is not None:
             return
-        self._fts_db = sqlite3.connect(':memory:', check_same_thread=False)
-        cur = self._fts_db.cursor()
+        path = self._fts_path
+        if path is not None and path.exists():
+            db = sqlite3.connect(f'file:{path}?mode=ro', uri=True, check_same_thread=False)
+            try:
+                rows = db.execute('SELECT count(*) FROM fts_entries').fetchone()[0]
+            except sqlite3.DatabaseError:
+                rows = -1
+            if rows == len(self.entries):
+                self._fts_db = db
+                return
+            db.close()  # damaged, or not this generation's: rebuilt below
+        building = None
+        if path is not None:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            building = path.with_name(f'.{path.stem}.{os.getpid()}.building')
+            building.unlink(missing_ok=True)
+        db = sqlite3.connect(':memory:' if building is None else str(building),
+                             check_same_thread=False)
+        cur = db.cursor()
         cur.execute('''
             CREATE VIRTUAL TABLE fts_entries USING fts5(
                 title, text, source,
@@ -208,7 +242,16 @@ class SearchEngine:
                 'INSERT INTO fts_entries(rowid, title, text, source) VALUES (?, ?, ?, ?)',
                 (i, entry.title or '', entry.text or '', entry.source or '')
             )
-        self._fts_db.commit()
+        db.commit()
+        if building is not None:
+            # Whole or absent: a search running beside this one never opens half a file.
+            db.close()
+            os.replace(building, path)
+            for other in path.parent.glob('*.sqlite'):
+                if other != path:
+                    other.unlink(missing_ok=True)  # an earlier generation's
+            db = sqlite3.connect(f'file:{path}?mode=ro', uri=True, check_same_thread=False)
+        self._fts_db = db
 
     @staticmethod
     def _fts5_safe_query(query: str, any_term: bool = False) -> str:
