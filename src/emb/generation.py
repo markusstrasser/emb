@@ -7,6 +7,9 @@ A lane root contains immutable generations and one small activation pointer::
       current.json
       fts/<generation-id>.sqlite    (derived: the active generation's keyword index,
                                      written by its first hybrid search; safe to delete)
+      quick/<generation-id>.npz     (derived: the stamp of the last full validation and
+                                     the row offsets a search reads entries by; written
+                                     at activation; safe to delete)
 
 ``generation.json`` is the only metadata authority.  Writers stage beside the
 final generation, validate the complete payload, rename it atomically, and only
@@ -22,6 +25,7 @@ import os
 import re
 import shutil
 import uuid
+from collections import abc
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -572,6 +576,214 @@ def read_generation(
     return entries, embeddings, generation.manifest
 
 
+QUICK_VERSION = 1
+
+
+class LazyEntries(abc.Sequence):
+    """A generation's entries, each read from entries.jsonl when it is asked for.
+
+    Parsing 248,973 entries took 2.2 s of every search and about 1.5 GB of memory
+    (2026-11-25), and a search returns a few dozen of them. Indexing reads one row at its
+    byte offset. Iterating loads every row once and keeps them, so a caller that walks the
+    entries (a filter callable, a neighbour index, the date sort) pays what it paid before;
+    `stream()` walks them without keeping any. `source_mask` answers a source filter from
+    a column, without a row read.
+    """
+
+    def __init__(self, path: Path, offsets: np.ndarray, source_codes: np.ndarray,
+                 source_names: Sequence[str]):
+        self._path = Path(path)
+        self._offsets = offsets
+        self._codes = source_codes
+        self._names = list(source_names)
+        self._fd: Optional[int] = None
+        self._all: Optional[list[Entry]] = None
+
+    def __len__(self) -> int:
+        return len(self._offsets) - 1
+
+    @property
+    def loaded(self) -> bool:
+        """Whether every entry has been parsed and kept."""
+        return self._all is not None
+
+    def _row(self, index: int) -> Entry:
+        if self._fd is None:
+            self._fd = os.open(self._path, os.O_RDONLY)
+        start, end = int(self._offsets[index]), int(self._offsets[index + 1])
+        # pread carries its own offset, so two threads can read through one descriptor.
+        return Entry.from_dict(json.loads(os.pread(self._fd, end - start, start)))
+
+    def __getitem__(self, index):
+        if self._all is not None:
+            return self._all[index]
+        if isinstance(index, slice):
+            return [self._row(i) for i in range(*index.indices(len(self)))]
+        index = int(index)
+        if index < 0:
+            index += len(self)
+        if not 0 <= index < len(self):
+            raise IndexError("entry index out of range")
+        return self._row(index)
+
+    def __iter__(self):
+        return iter(self.load())
+
+    def load(self) -> list[Entry]:
+        """Every entry, parsed once and kept."""
+        if self._all is None:
+            self._all = list(self.stream())
+        return self._all
+
+    def stream(self):
+        """Every entry in order, none kept."""
+        with self._path.open("rb") as handle:
+            for line in handle:
+                yield Entry.from_dict(json.loads(line))
+
+    def source_mask(self, sources: Set[str]) -> np.ndarray:
+        """True for each entry whose source is one of `sources`."""
+        wanted = [code for code, name in enumerate(self._names) if name in sources]
+        return np.isin(self._codes, wanted)
+
+    def __del__(self):
+        if getattr(self, "_fd", None) is not None:
+            try:
+                os.close(self._fd)
+            except OSError:
+                pass
+
+
+def _payload_stamp(generation_path: Path, manifest_sha256: str) -> dict[str, Any]:
+    """What a full validation vouched for: the manifest, which names both payload
+    digests, and each payload file's size and modification time."""
+    files = {}
+    for name in ("entries.jsonl", "embeddings.npy"):
+        stat = (generation_path / name).stat()
+        files[name] = [stat.st_size, stat.st_mtime_ns]
+    return {"version": QUICK_VERSION, "manifest_sha256": manifest_sha256, "files": files}
+
+
+def _quick_path(lane_root: Path, generation_id: str) -> Path:
+    return lane_root / "quick" / f"{generation_id}.npz"
+
+
+def _write_quick(
+    lane_root: Path, generation: Generation, stamp: dict[str, Any]
+) -> Optional[LazyEntries]:
+    """Record a validated generation's stamp, row offsets and source column, and return
+    its entries as rows read on demand. None when entries.jsonl is not one row per
+    newline or changed while it was validated; a lane that cannot be written still gets
+    the rows, without the record."""
+    entries_path = generation.path / "entries.jsonl"
+    ends, position = [np.zeros(1, dtype=np.int64)], 0
+    with entries_path.open("rb") as handle:
+        while chunk := handle.read(1 << 24):
+            found = np.flatnonzero(np.frombuffer(chunk, dtype=np.uint8) == 10)
+            ends.append(found.astype(np.int64) + position + 1)
+            position += len(chunk)
+    offsets = np.concatenate(ends)
+    if int(offsets[-1]) != position:
+        offsets = np.append(offsets, position)  # a last row with no newline
+    if len(offsets) - 1 != len(generation.entries):
+        return None
+    names = sorted({entry.source for entry in generation.entries if entry.source is not None})
+    code = {name: index for index, name in enumerate(names)}
+    codes = np.fromiter(
+        (code.get(entry.source, -1) for entry in generation.entries),
+        dtype=np.int32, count=len(generation.entries),
+    )
+    try:
+        if _payload_stamp(generation.path, stamp["manifest_sha256"]) != stamp:
+            return None
+    except OSError:
+        return None
+    path = _quick_path(lane_root, generation.generation_id)
+    temp = path.with_name(f".{path.stem}.{os.getpid()}.{uuid.uuid4().hex}.tmp")
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with temp.open("wb") as handle:
+            np.savez(
+                handle,
+                stamp=np.array(json.dumps(stamp, sort_keys=True)),
+                offsets=offsets,
+                source_codes=codes,
+                source_names=np.array(names, dtype=np.str_),
+            )
+        os.replace(temp, path)
+        for other in path.parent.iterdir():
+            if other != path:
+                other.unlink(missing_ok=True)  # an earlier generation's, or a dead writer's
+    except OSError:
+        try:
+            temp.unlink(missing_ok=True)
+        except OSError:
+            pass
+    return LazyEntries(entries_path, offsets, codes, names)
+
+
+def _read_quick(
+    lane_root: Path, generation_path: Path, manifest: dict[str, Any], stamp: dict[str, Any]
+) -> Optional[tuple[LazyEntries, np.ndarray, dict[str, Any]]]:
+    """The generation as its record describes it, or None when the record is missing,
+    damaged, or about other bytes than the ones on disk."""
+    try:
+        with np.load(_quick_path(lane_root, manifest["generation_id"]), allow_pickle=False) as saved:
+            if json.loads(str(saved["stamp"])) != stamp:
+                return None
+            offsets = saved["offsets"]
+            codes = saved["source_codes"]
+            names = [str(name) for name in saved["source_names"]]
+        count = manifest["entry_count"]
+        if (len(offsets) - 1 != count or len(codes) != count
+                or int(offsets[-1]) != stamp["files"]["entries.jsonl"][0]):
+            return None
+        array = np.load(generation_path / "embeddings.npy", mmap_mode="r", allow_pickle=False)
+        if list(array.shape) != [count, manifest["embedding"]["dimension"]] \
+                or str(array.dtype) != "float32":
+            return None
+    except Exception:
+        return None
+    return LazyEntries(generation_path / "entries.jsonl", offsets, codes, names), array, manifest
+
+
+def open_generation(
+    lane_root: Path,
+) -> tuple[Sequence[Entry], np.ndarray, dict[str, Any]]:
+    """Read the active generation for a search: validated in full once, then by its stamp.
+
+    `read_generation` hashes both payloads, parses every entry and re-derives the
+    manifest's digests on each call: 9 to 12 s and about 3 GB on 248,973 entries
+    (2026-11-25), for a search that returns a few dozen rows. A generation never changes,
+    so the full validation is recorded once, at activation or on the first read, with the
+    manifest's digest and each payload's size and modification time. While those still
+    match, this returns the entries as rows read on demand and the vectors memory-mapped.
+    Anything else (no record, a payload touched, a lane that cannot be written) gets the
+    full validation and its typed errors. `EMB_FULL_VALIDATION=1` forces it.
+
+    The stamp does not catch a payload rewritten at the same size with its modification
+    time restored; `read_generation` does.
+    """
+
+    lane_root = Path(lane_root)
+    generation_path, expected_digest, manifest = _resolve_active_generation(lane_root)
+    try:
+        stamp = _payload_stamp(generation_path, expected_digest)
+    except OSError:
+        stamp = None  # a payload is missing: the validation names it
+    if stamp is not None and os.environ.get("EMB_FULL_VALIDATION") != "1":
+        quick = _read_quick(lane_root, generation_path, manifest, stamp)
+        if quick is not None:
+            return quick
+    generation = validate_generation(
+        generation_path, expected_manifest_sha256=expected_digest, mmap=True
+    )
+    rows = _write_quick(lane_root, generation, stamp) if stamp is not None else None
+    if rows is not None:
+        return rows, generation.embeddings, generation.manifest
+    return generation.entries, generation.embeddings, generation.manifest
+
+
 def activate_generation(lane_root: Path, generation_id: str) -> dict[str, Any]:
     """Atomically activate an already-complete, fully validated generation."""
 
@@ -580,6 +792,12 @@ def activate_generation(lane_root: Path, generation_id: str) -> dict[str, Any]:
     generation_path = lane_root / "generations" / generation_id
     if not generation_path.is_dir():
         raise GenerationNotFoundError(f"generation {generation_id!r} does not exist")
+    try:
+        stamp = _payload_stamp(
+            generation_path, _sha256_file(generation_path / "generation.json")
+        )
+    except OSError:
+        stamp = None
     generation = validate_generation(generation_path)
     manifest_sha256 = _sha256_file(generation_path / "generation.json")
     pointer = {
@@ -594,6 +812,8 @@ def activate_generation(lane_root: Path, generation_id: str) -> dict[str, Any]:
         _fsync_file(handle)
     os.replace(temp_path, lane_root / "current.json")
     _fsync_directory(lane_root)
+    if stamp is not None and stamp["manifest_sha256"] == manifest_sha256:
+        _write_quick(lane_root, generation, stamp)  # so no search validates it again
     return pointer
 
 

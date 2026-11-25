@@ -773,3 +773,76 @@ def test_dates_are_parsed_only_when_a_search_reads_them():
     assert len(engine.search('x')) == 2
     assert engine._dates is None
     assert [r['id'] for r in engine.search('x', since=datetime(2025, 1, 1))] == ['new']
+
+
+def _generation_engines(tmp_path, rows=400, dim=8):
+    """A generation opened as SearchEngine opens it (entries read on demand) and the same
+    data given whole, which takes the per-entry loop."""
+    from emb.generation import LazyEntries, default_text_recipe, read_generation, write_generation
+    from emb.schema import Entry
+
+    rng = np.random.default_rng(7)
+    words = ['alpha', 'beta', 'gamma', 'delta', 'epsilon', 'zeta', 'eta', 'theta']
+    entries = [
+        Entry(
+            id=f'e{i}', text=' '.join(rng.choice(words, size=5)), source='abc'[i % 3],
+            title=words[i % 8] if i % 2 else None,
+            metadata={'parent_id': f'p{i % 37}'} if i % 3 == 0 else {},
+        )
+        for i in range(rows)
+    ]
+    vectors = rng.normal(size=(rows, dim)).astype(np.float32)
+    vectors /= np.linalg.norm(vectors, axis=1, keepdims=True)
+    write_generation(
+        tmp_path, entries, vectors, generation_id='g1', lane='text',
+        embedding_model='test-model', recipes=[default_text_recipe('test-model', dim)],
+        generator={'app_git_commit': 'a', 'emb_git_commit': 'e', 'generator_version': 't'},
+    )
+    on_demand = SearchEngine(tmp_path)
+    assert isinstance(on_demand.entries, LazyEntries)
+    whole = SearchEngine.from_data(read_generation(tmp_path)[0], vectors)
+    queries = {q: rng.normal(size=dim).astype(np.float32)
+               for q in ('alpha beta', 'gamma', 'zeta eta theta')}
+    for engine in (on_demand, whole):
+        engine._encode_query = lambda q: queries[q]
+        engine._reranker = type('Fake', (), {
+            'predict': staticmethod(lambda pairs: [float(len(p[1]) % 7) for p in pairs])})()
+    return on_demand, whole, list(queries)
+
+
+def test_generation_ranking_on_arrays_matches_the_entry_loop(tmp_path):
+    on_demand, whole, queries = _generation_engines(tmp_path)
+    assert on_demand._model_name == 'test-model'
+    options = [
+        {},
+        {'hybrid': True},
+        {'hybrid': True, 'any_term': True, 'top_k': 40},
+        {'hybrid': True, 'any_term': True, 'sources': {'a', 'c'}},
+        {'hybrid': True, 'sources': {'b'}, 'provenance': True},
+        {'hybrid': True, 'fusion': 'convex', 'convex_alpha': 0.3, 'any_term': True},
+        {'hybrid': True, 'fusion': 'convex', 'sources': {'a'}, 'provenance': True},
+        {'min_similarity': 0.2, 'top_k': 60},
+        {'hybrid': True, 'any_term': True, 'min_similarity': 0.1, 'sources': {'a', 'b'}},
+        {'hybrid': True, 'any_term': True, 'dedup_key': lambda r: r['entry'].title},
+        {'hybrid': True, 'any_term': True, 'rerank': True, 'top_k': 5, 'provenance': True},
+        {'top_k': 0},
+        {'sources': {'missing'}, 'hybrid': True},
+    ]
+    for query in queries:
+        for option in options:
+            assert on_demand.search(query, **option) == whole.search(query, **option), option
+    assert not on_demand.entries.loaded  # no search parsed every entry
+
+
+def test_generation_search_options_that_walk_entries_still_work(tmp_path):
+    on_demand, whole, queries = _generation_engines(tmp_path)
+    spread = lambda query, results, valid: list(reversed(results))
+    options = [
+        {'entry_filter': lambda entry: entry.source == 'a', 'hybrid': True, 'any_term': True},
+        {'freshness_weight': 0.5},
+        {'sort_by': 'date', 'top_k': 5},
+        {'post_processors': [spread], 'top_k': 400},
+    ]
+    for option in options:
+        assert on_demand.search(queries[0], **option) == whole.search(queries[0], **option)
+    assert on_demand.entries.loaded

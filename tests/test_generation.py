@@ -5,13 +5,17 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import shutil
 from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
 import pytest
 from typer.testing import CliRunner
 
+import emb.generation as generation_module
 from emb.generation import (
+    LazyEntries,
+    open_generation,
     DuplicateEntryIdError,
     EmbeddingValidationError,
     EntryValidationError,
@@ -403,3 +407,95 @@ def test_info_reads_generation_manifest(tmp_path):
     assert "generation g1" in result.output
     assert "test-model" in result.output
     assert "notes: 1" in result.output
+
+
+def test_search_open_reads_by_the_stamp_written_at_activation(tmp_path, monkeypatch):
+    _write(tmp_path)
+    assert [path.name for path in (tmp_path / "quick").iterdir()] == ["g1.npz"]
+
+    def refuse(*args, **kwargs):
+        raise AssertionError("a stamped generation was validated again")
+
+    monkeypatch.setattr(generation_module, "validate_generation", refuse)
+    monkeypatch.setattr(generation_module, "_sha256_file", refuse)
+    entries, embeddings, manifest = open_generation(tmp_path)
+
+    assert isinstance(entries, LazyEntries) and len(entries) == 2
+    assert entries[1].id == "a-2" and entries[-2].id == "a-1"
+    assert [entry.id for entry in entries[0:2]] == ["a-1", "a-2"]
+    with pytest.raises(IndexError):
+        entries[2]
+    assert entries.source_mask({"docs"}).tolist() == [False, True]
+    assert [entry.id for entry in entries.stream()] == ["a-1", "a-2"]
+    assert [entry.id for entry in entries] == ["a-1", "a-2"]
+    np.testing.assert_array_equal(embeddings, _vectors())
+    assert manifest["generation_id"] == "g1"
+
+
+@pytest.mark.parametrize("payload", ["entries.jsonl", "embeddings.npy"])
+def test_payload_changed_after_a_stamped_read_fails_typed(tmp_path, payload):
+    _write(tmp_path)
+    open_generation(tmp_path)
+    path = tmp_path / "generations" / "g1" / payload
+    data = bytearray(path.read_bytes())
+    data[-2] ^= 1  # the same size
+    before = path.stat()
+    path.write_bytes(bytes(data))
+    os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns + 1_000_000_000))
+
+    with pytest.raises(PayloadDigestMismatchError):
+        open_generation(tmp_path)
+    with pytest.raises(PayloadDigestMismatchError):
+        SearchEngine(tmp_path)
+
+
+def test_first_search_open_without_a_record_validates_and_writes_it(tmp_path, monkeypatch):
+    _write(tmp_path)
+    shutil.rmtree(tmp_path / "quick")
+    calls = []
+    real = generation_module.validate_generation
+    monkeypatch.setattr(
+        generation_module, "validate_generation",
+        lambda *args, **kwargs: (calls.append(1), real(*args, **kwargs))[1],
+    )
+
+    entries, _, _ = open_generation(tmp_path)
+    assert calls == [1] and isinstance(entries, LazyEntries)
+    assert (tmp_path / "quick" / "g1.npz").exists()
+    open_generation(tmp_path)
+    assert calls == [1]
+
+    monkeypatch.setenv("EMB_FULL_VALIDATION", "1")
+    assert [entry.id for entry in open_generation(tmp_path)[0]] == ["a-1", "a-2"]
+    assert calls == [1, 1]
+
+
+def test_damaged_record_falls_back_to_validation(tmp_path):
+    _write(tmp_path)
+    record = tmp_path / "quick" / "g1.npz"
+    record.write_bytes(b"not an archive")
+
+    entries, _, _ = open_generation(tmp_path)
+    assert [entry.id for entry in entries] == ["a-1", "a-2"]
+    with np.load(record, allow_pickle=False) as saved:
+        assert saved["offsets"].tolist()[0] == 0
+
+
+def test_activation_replaces_the_earlier_generations_record(tmp_path):
+    _write(tmp_path, "g1")
+    _write(tmp_path, "g2", prefix="b")
+    assert [path.name for path in (tmp_path / "quick").iterdir()] == ["g2.npz"]
+    assert [entry.id for entry in open_generation(tmp_path)[0]] == ["b-1", "b-2"]
+
+
+def test_lane_that_cannot_keep_a_record_still_reads(tmp_path, monkeypatch):
+    _write(tmp_path)
+    shutil.rmtree(tmp_path / "quick")
+
+    def refuse(*args, **kwargs):
+        raise OSError("read-only file system")
+
+    monkeypatch.setattr(generation_module.np, "savez", refuse)
+    entries, _, _ = open_generation(tmp_path)
+    assert [entry.id for entry in entries] == ["a-1", "a-2"]
+    assert list((tmp_path / "quick").iterdir()) == []

@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import List, Dict, Set, Optional, Tuple, Callable
 from datetime import datetime
 from dateutil import parser as date_parser
+from emb.generation import LazyEntries
 from emb.schema import Entry
 
 RRF_K = 60  # Reciprocal Rank Fusion constant
@@ -39,6 +40,16 @@ def passage_windows(text: str, size: int = RERANK_WINDOW_CHARS,
         windows.append(text[start:start + size])
         start += stride
     return windows
+
+
+class _Rows:
+    """Row membership by a boolean mask, for `_bm25_search`'s `valid_rowids`."""
+
+    def __init__(self, mask: np.ndarray):
+        self._mask = mask
+
+    def __contains__(self, rowid: int) -> bool:
+        return bool(self._mask[rowid])
 
 
 def expand_sources(sources: Set[str], groups: Dict[str, Set[str]]) -> Set[str]:
@@ -120,8 +131,8 @@ class SearchEngine:
         fts_path = None
         if index_path.is_dir():
             if (index_path / "current.json").exists():
-                from emb.generation import read_generation
-                entries, embeddings, metadata = read_generation(index_path)
+                from emb.generation import open_generation
+                entries, embeddings, metadata = open_generation(index_path)
                 fts_path = index_path / "fts" / f"{metadata['generation_id']}.sqlite"
             else:
                 # Pre-generation split format, retained for offline conversion.
@@ -159,7 +170,10 @@ class SearchEngine:
         self._dates = None  # lazy, see _parsed_dates
 
         # Model config from index metadata
-        self._model_name = self.metadata.get('embedding_model', 'Alibaba-NLP/gte-modernbert-base')
+        # A generation's manifest names its model under `embedding`; older indexes at the top.
+        self._model_name = (self.metadata.get('embedding_model')
+                            or (self.metadata.get('embedding') or {}).get('model')
+                            or 'Alibaba-NLP/gte-modernbert-base')
         self._embedding_model = None  # lazy
         self._fts_db = None  # lazy
         self._fts_path = None  # set for a generation: where its FTS index is kept
@@ -242,7 +256,8 @@ class SearchEngine:
                 tokenize='porter unicode61'
             )
         ''')
-        for i, entry in enumerate(self.entries):
+        rows = self.entries.stream() if isinstance(self.entries, LazyEntries) else self.entries
+        for i, entry in enumerate(rows):
             cur.execute(
                 'INSERT INTO fts_entries(rowid, title, text, source) VALUES (?, ?, ?, ?)',
                 (i, entry.title or '', entry.text or '', entry.source or '')
@@ -475,6 +490,13 @@ class SearchEngine:
             else:
                 effective_half_lives = source_half_lives
 
+        if (isinstance(self.entries, LazyEntries) and entry_filter is None and since is None
+                and not post_processors and freshness_weight <= 0 and sort_by != 'date'):
+            pool_size = max(top_k * 5, 100) if rerank else top_k
+            results = self._ranked_pool(query, pool_size, sources, min_similarity, hybrid,
+                                        fusion, convex_alpha, any_term, dedup_key, provenance)
+            return self._finish(query, results, top_k, rerank, provenance)
+
         query_emb = self._encode_query(query)
         sims = self.embeddings @ query_emb
 
@@ -596,7 +618,93 @@ class SearchEngine:
         # phenome fetch_k=top_k*5 hack did that, coupling final-result count to pool size).
         pool_size = max(top_k * 5, 100) if rerank else top_k
         results = self._deduplicate(results, pool_size, dedup_key=dedup_key)
+        return self._finish(query, results, top_k, rerank, provenance)
 
+    def _ranked_pool(self, query: str, pool_size: int, sources: Optional[Set[str]],
+                     min_similarity: float, hybrid: bool, fusion: str, convex_alpha: float,
+                     any_term: bool, dedup_key: Optional[Callable],
+                     provenance: bool) -> List[dict]:
+        """The first `pool_size` results in score order, deduplicated: what `search`
+        computes entry by entry, done on arrays, for a generation whose entries are read
+        on demand. Only the rows it returns are read. The scores are the same float
+        operations as in `search`; entries with equal scores come in index order.
+
+        On 248,973 entries the per-entry loops took 1 to 2 s a query and built a dict for
+        every entry (2026-11-25)."""
+        sims = np.asarray(self.embeddings @ self._encode_query(query))
+        count = len(self.entries)
+        mask = self.entries.source_mask(sources) if sources else np.ones(count, dtype=bool)
+        if min_similarity > 0:
+            mask &= sims.astype(np.float64) >= min_similarity
+        valid = np.flatnonzero(mask)
+        valid_sims = sims[valid]
+        dense_rank = np.empty(len(valid), dtype=np.int64)
+        dense_rank[np.argsort(-valid_sims, kind='stable')] = np.arange(len(valid))
+
+        bm25_rank: Dict[int, int] = {}
+        bm25_score: Dict[int, float] = {}
+        if hybrid:
+            narrowed = (bool(sources) or min_similarity > 0) and len(valid) < count
+            for idx, score in self._bm25_search(
+                    query, limit=200, valid_rowids=_Rows(mask) if narrowed else None,
+                    any_term=any_term):
+                if mask[idx]:
+                    bm25_rank[idx] = len(bm25_rank)
+                    bm25_score[idx] = score
+        where = {idx: int(np.searchsorted(valid, idx)) for idx in bm25_rank}
+
+        if hybrid and fusion == 'convex':
+            alpha = min(1.0, max(0.0, convex_alpha))
+            dense = valid_sims.astype(np.float64)
+            low, high = (dense.min(), dense.max()) if len(dense) else (0.0, 1.0)
+            d = (dense - low) / (high - low) if high > low else np.zeros(len(valid))
+            b = np.zeros(len(valid))
+            if bm25_score:
+                b_low, b_high = min(bm25_score.values()), max(bm25_score.values())
+                if b_high > b_low:
+                    for idx, pos in where.items():
+                        b[pos] = (bm25_score[idx] - b_low) / (b_high - b_low)
+            score = alpha * d + (1.0 - alpha) * b
+        elif hybrid:
+            score = 1.0 / (RRF_K + dense_rank)
+            for idx, pos in where.items():
+                score[pos] += 1.0 / (RRF_K + bm25_rank[idx])
+        else:
+            score = valid_sims.astype(np.float64)
+
+        if dedup_key is None:
+            dedup_key = lambda r: r['entry'].metadata.get('parent_id')
+        results: List[dict] = []
+        seen = set()
+        for pos in np.argsort(-score, kind='stable'):
+            if len(results) >= pool_size:
+                break
+            i = int(valid[pos])
+            sim = float(sims[i])
+            r = {'idx': i, 'entry': self.entries[i], 'similarity': sim,
+                 'score': float(score[pos])}
+            if provenance:
+                rank = int(dense_rank[pos])
+                prov = {'dense_sim': round(sim, 4), 'dense_rank': rank}
+                if hybrid:
+                    prov['bm25_rank'] = bm25_rank.get(i)
+                    prov['rrf_dense'] = round(1.0 / (RRF_K + rank), 6)
+                    prov['rrf_bm25'] = round(
+                        1.0 / (RRF_K + bm25_rank[i]) if i in bm25_rank else 0.0, 6
+                    )
+                    prov['rrf_total'] = round(float(score[pos]), 6)
+                r['provenance'] = prov
+            key = dedup_key(r)
+            if key is not None:
+                if key in seen:
+                    continue
+                seen.add(key)
+            results.append(r)
+        return results
+
+    def _finish(self, query: str, results: List[dict], top_k: int, rerank: bool,
+                provenance: bool) -> List[dict]:
+        """Rerank the pool when asked, cut it to `top_k` and format it."""
         if rerank and results:
             results = self._rerank(query, results, top_k, provenance=provenance)
 
