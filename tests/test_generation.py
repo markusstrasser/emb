@@ -470,6 +470,15 @@ def test_first_search_open_without_a_record_validates_and_writes_it(tmp_path, mo
     assert calls == [1, 1]
 
 
+def test_rows_stay_readable_after_their_generation_is_pruned(tmp_path):
+    _write(tmp_path, "g1")
+    entries, _, _ = open_generation(tmp_path)
+    _write(tmp_path, "g2", prefix="b")
+    assert prune_generations(tmp_path, keep_inactive=0) == ["g1"]
+    assert not (tmp_path / "generations" / "g1").exists()
+    assert entries[0].id == "a-1" and [entry.id for entry in entries.stream()] == ["a-1", "a-2"]
+
+
 def test_damaged_record_falls_back_to_validation(tmp_path):
     _write(tmp_path)
     record = tmp_path / "quick" / "g1.npz"

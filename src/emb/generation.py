@@ -582,8 +582,8 @@ QUICK_VERSION = 1
 class LazyEntries(abc.Sequence):
     """A generation's entries, each read from entries.jsonl when it is asked for.
 
-    Parsing 248,973 entries took 2.2 s of every search and about 1.5 GB of memory
-    (2026-11-25), and a search returns a few dozen of them. Indexing reads one row at its
+    Parsing 248,973 entries took 2.2 s of every search (2026-11-25), and a search returns
+    a few dozen of them. Indexing reads one row at its
     byte offset. Iterating loads every row once and keeps them, so a caller that walks the
     entries (a filter callable, a neighbour index, the date sort) pays what it paid before;
     `stream()` walks them without keeping any. `source_mask` answers a source filter from
@@ -596,7 +596,9 @@ class LazyEntries(abc.Sequence):
         self._offsets = offsets
         self._codes = source_codes
         self._names = list(source_names)
-        self._fd: Optional[int] = None
+        # Opened here, so the rows stay readable if the generation is pruned meanwhile: a
+        # reader pins the generation it resolved.
+        self._fd: Optional[int] = os.open(self._path, os.O_RDONLY)
         self._all: Optional[list[Entry]] = None
 
     def __len__(self) -> int:
@@ -608,8 +610,6 @@ class LazyEntries(abc.Sequence):
         return self._all is not None
 
     def _row(self, index: int) -> Entry:
-        if self._fd is None:
-            self._fd = os.open(self._path, os.O_RDONLY)
         start, end = int(self._offsets[index]), int(self._offsets[index + 1])
         # pread carries its own offset, so two threads can read through one descriptor.
         return Entry.from_dict(json.loads(os.pread(self._fd, end - start, start)))
@@ -637,9 +637,8 @@ class LazyEntries(abc.Sequence):
 
     def stream(self):
         """Every entry in order, none kept."""
-        with self._path.open("rb") as handle:
-            for line in handle:
-                yield Entry.from_dict(json.loads(line))
+        for index in range(len(self)):
+            yield self._row(index)
 
     def source_mask(self, sources: Set[str]) -> np.ndarray:
         """True for each entry whose source is one of `sources`."""
@@ -753,7 +752,7 @@ def open_generation(
     """Read the active generation for a search: validated in full once, then by its stamp.
 
     `read_generation` hashes both payloads, parses every entry and re-derives the
-    manifest's digests on each call: 9 to 12 s and about 3 GB on 248,973 entries
+    manifest's digests on each call: 9 to 12 s and a peak of 2.3 GB on 248,973 entries
     (2026-11-25), for a search that returns a few dozen rows. A generation never changes,
     so the full validation is recorded once, at activation or on the first read, with the
     manifest's digest and each payload's size and modification time. While those still
