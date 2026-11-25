@@ -142,6 +142,12 @@ generation = write_generation(
 # Resolves current.json once, validates every digest/shape/recipe invariant,
 # and pins one immutable generation.
 entries, embeddings, manifest = read_generation("my_index/")
+
+# What a search uses: the same generation, validated in full once (at activation or
+# on the first search) and after that opened by its stamp in quick/<generation>.npz.
+# Entries are rows read on demand, vectors are memory-mapped. A payload whose size
+# or modification time changed is validated again; EMB_FULL_VALIDATION=1 forces it.
+entries, embeddings, manifest = open_generation("my_index/")
 ```
 
 `generation.json` is the sole metadata authority. Writers stage
