@@ -179,6 +179,8 @@ class SearchEngine:
         self._fts_path = None  # set for a generation: where its FTS index is kept
         self._reranker = None  # lazy
         self._reranker_model = None  # set by _get_reranker; None when tests inject a mock
+        self._dense_cache: Dict[str, np.ndarray] = {}
+        self._dense_cache_key: Tuple[Optional[Callable], int] = (None, id(embeddings))
 
     @property
     def _parsed_dates(self) -> List[Optional[datetime]]:
@@ -299,9 +301,31 @@ class SearchEngine:
             return ' OR '.join(safe_tokens)
         return ' '.join(safe_tokens)
 
+    def _dense_scores(self, query: str) -> np.ndarray:
+        """Compute (or reuse) dense similarity scores across all entries for `query`.
+
+        In multi-bucket `--batch` queries (e.g. searching main, bookmark, canon, and
+        preprint buckets for the same query), this avoids re-encoding the same query
+        and re-multiplying the full embedding matrix per bucket. Automatically
+        invalidates if `_encode_query` or `embeddings` is replaced (e.g. in tests).
+        """
+        key = (self.__dict__.get('_encode_query'), id(self.embeddings))
+        if key != self._dense_cache_key:
+            self._dense_cache.clear()
+            self._dense_cache_key = key
+        cached = self._dense_cache.get(query)
+        if cached is not None:
+            return cached
+        sims = np.asarray(self.embeddings @ self._encode_query(query))
+        if len(self._dense_cache) >= 64:
+            self._dense_cache.pop(next(iter(self._dense_cache)))
+        self._dense_cache[query] = sims
+        return sims
+
     def _bm25_search(self, query: str, limit: int = 200,
                      valid_rowids: Optional[Set[int]] = None,
-                     any_term: bool = False) -> List[Tuple[int, float]]:
+                     any_term: bool = False,
+                     sources: Optional[Set[str]] = None) -> List[Tuple[int, float]]:
         """BM25 search via FTS5. Returns (index, score) tuples.
 
         When `valid_rowids` is given, the limit counts only rows that survive the
@@ -310,9 +334,11 @@ class SearchEngine:
         leg sees every matching row. This is the one real truncation surface in hybrid
         search (dense pre-filters exactly).
 
-        The filter is applied here, to the matches read in rank order, and not in the
-        SQL: as `rowid IN (...)` SQLite ran one FTS lookup per allowed row, 121 s for
-        12,000 rows on a 154,484-entry index where the unfiltered query takes 0.2 s.
+        When `sources` contains clean alphanumeric names, we also push a `source:`
+        MATCH clause into FTS5 (column weight is 0.0, so BM25 scores are unchanged)
+        while STILL enforcing exact `valid_rowids` membership in Python before counting
+        toward `limit`. That avoids Porter-stemming collisions (e.g. `bookmark` vs
+        `bookmarks`) while skipping non-matching sources inside the inverted index.
 
         Invariant (load-bearing for valid_rowids): FTS rowid == the entry's enumerate
         index in self.entries (see _ensure_fts_index, which inserts rowid=i), which is
@@ -322,6 +348,12 @@ class SearchEngine:
         safe = self._fts5_safe_query(query, any_term=any_term)
         if not safe:
             return []
+        match_expr = safe
+        if (valid_rowids is not None and sources
+                and all(isinstance(s, str) and s.isalnum() and s not in {'AND', 'OR', 'NOT'}
+                        for s in sources)):
+            src_clause = ' OR '.join(f'source:"{s}"' for s in sorted(sources))
+            match_expr = f'({src_clause}) AND ({safe})'
         cur = self._fts_db.cursor()
         try:
             if valid_rowids is not None:
@@ -330,7 +362,7 @@ class SearchEngine:
                     SELECT rowid, bm25(fts_entries, 10.0, 1.0, 0.0) as score
                     FROM fts_entries WHERE fts_entries MATCH ?
                     ORDER BY score
-                ''', (safe,)):
+                ''', (match_expr,)):
                     if row[0] in valid_rowids:
                         rows.append(row)
                         if len(rows) >= limit:
@@ -340,7 +372,7 @@ class SearchEngine:
                     SELECT rowid, bm25(fts_entries, 10.0, 1.0, 0.0) as score
                     FROM fts_entries WHERE fts_entries MATCH ?
                     ORDER BY score LIMIT ?
-                ''', (safe, limit)).fetchall()
+                ''', (match_expr, limit)).fetchall()
         except sqlite3.OperationalError as e:
             # A malformed FTS query degrades hybrid → dense-only. Surface it rather
             # than silently dropping the BM25 leg.
@@ -497,8 +529,7 @@ class SearchEngine:
                                         fusion, convex_alpha, any_term, dedup_key, provenance)
             return self._finish(query, results, top_k, rerank, provenance)
 
-        query_emb = self._encode_query(query)
-        sims = self.embeddings @ query_emb
+        sims = self._dense_scores(query)
 
         # Filter
         valid = set()
@@ -522,7 +553,7 @@ class SearchEngine:
             is_filtered = bool(sources) or entry_filter is not None or since is not None or min_similarity > 0
             valid_rowids = valid if (is_filtered and len(valid) < len(self.entries)) else None
             bm25_results = self._bm25_search(query, limit=200, valid_rowids=valid_rowids,
-                                             any_term=any_term)
+                                             any_term=any_term, sources=sources)
             rank = 0
             for idx, score in bm25_results:
                 if idx in valid:
@@ -631,7 +662,7 @@ class SearchEngine:
 
         On 248,973 entries the per-entry loops took 1 to 2 s a query and built a dict for
         every entry (2026-11-25)."""
-        sims = np.asarray(self.embeddings @ self._encode_query(query))
+        sims = self._dense_scores(query)
         count = len(self.entries)
         mask = self.entries.source_mask(sources) if sources else np.ones(count, dtype=bool)
         if min_similarity > 0:
@@ -647,7 +678,7 @@ class SearchEngine:
             narrowed = (bool(sources) or min_similarity > 0) and len(valid) < count
             for idx, score in self._bm25_search(
                     query, limit=200, valid_rowids=_Rows(mask) if narrowed else None,
-                    any_term=any_term):
+                    any_term=any_term, sources=sources):
                 if mask[idx]:
                     bm25_rank[idx] = len(bm25_rank)
                     bm25_score[idx] = score

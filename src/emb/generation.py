@@ -808,22 +808,18 @@ def open_generation(
     return generation.entries, generation.embeddings, generation.manifest
 
 
-def activate_generation(lane_root: Path, generation_id: str) -> dict[str, Any]:
-    """Atomically activate an already-complete, fully validated generation."""
-
-    lane_root = Path(lane_root)
-    generation_id = _validate_generation_id(generation_id)
-    generation_path = lane_root / "generations" / generation_id
-    if not generation_path.is_dir():
-        raise GenerationNotFoundError(f"generation {generation_id!r} does not exist")
-    try:
-        stamp = _payload_stamp(
-            generation_path, _sha256_file(generation_path / "generation.json")
-        )
-    except OSError:
-        stamp = None
-    generation = validate_generation(generation_path)
-    manifest_sha256 = _sha256_file(generation_path / "generation.json")
+def _activate_validated(
+    lane_root: Path,
+    generation: Generation,
+    stamp: Optional[dict[str, Any]] = None,
+) -> dict[str, Any]:
+    """Atomically activate an already-validated Generation and write its quick stamp."""
+    manifest_sha256 = _sha256_file(generation.path / "generation.json")
+    if stamp is None:
+        try:
+            stamp = _payload_stamp(generation.path, manifest_sha256)
+        except OSError:
+            stamp = None
     pointer = {
         "schema_version": SCHEMA_VERSION,
         "generation_id": generation.generation_id,
@@ -839,6 +835,24 @@ def activate_generation(lane_root: Path, generation_id: str) -> dict[str, Any]:
     if stamp is not None and stamp["manifest_sha256"] == manifest_sha256:
         _write_quick(lane_root, generation, stamp)  # so no search validates it again
     return pointer
+
+
+def activate_generation(lane_root: Path, generation_id: str) -> dict[str, Any]:
+    """Atomically activate an already-complete, fully validated generation."""
+
+    lane_root = Path(lane_root)
+    generation_id = _validate_generation_id(generation_id)
+    generation_path = lane_root / "generations" / generation_id
+    if not generation_path.is_dir():
+        raise GenerationNotFoundError(f"generation {generation_id!r} does not exist")
+    try:
+        stamp = _payload_stamp(
+            generation_path, _sha256_file(generation_path / "generation.json")
+        )
+    except OSError:
+        stamp = None
+    generation = validate_generation(generation_path)
+    return _activate_validated(lane_root, generation, stamp=stamp)
 
 
 def prune_generations(lane_root: Path, *, keep_inactive: int) -> list[str]:
@@ -1015,14 +1029,25 @@ def write_generation(
         _fsync_file(handle)
     _fsync_directory(staging_path)
 
-    # memory-mapped: every page is still read (digests, finiteness), and the caller's matrix
-    # is not loaded a second time beside it
-    validate_generation(staging_path, mmap=True)
+    # Validate the staged payload once before atomic publication (memory-mapped so
+    # the caller's matrix is not copied a second time), then reuse that validated
+    # Generation for activation and return without re-hashing/re-parsing 2 more times.
+    validated = validate_generation(staging_path, mmap=True)
     os.replace(staging_path, target_path)
     _fsync_directory(generations_path)
+    published_embeddings = np.load(
+        target_path / "embeddings.npy", mmap_mode="r", allow_pickle=False
+    )
+    published = Generation(
+        validated.generation_id,
+        target_path,
+        validated.manifest,
+        validated.entries,
+        published_embeddings,
+    )
     if activate:
-        activate_generation(lane_root, generation_id)
-    return validate_generation(target_path, mmap=True)
+        _activate_validated(lane_root, published)
+    return published
 
 
 def default_text_recipe(model: str, dimension: int) -> dict[str, Any]:

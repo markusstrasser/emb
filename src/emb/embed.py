@@ -146,10 +146,18 @@ class EmbeddingEngine:
             os.environ['TOKENIZERS_PARALLELISM'] = 'true'
             os.environ['PYTORCH_MPS_HIGH_WATERMARK_RATIO'] = '0.0'
             from sentence_transformers import SentenceTransformer
+            dtype_name = os.environ.get('EMB_DTYPE', '').strip().lower()
+            model_kwargs = {}
+            if dtype_name in ('float16', 'fp16', 'bfloat16', 'bf16'):
+                import torch
+                model_kwargs['torch_dtype'] = (
+                    torch.bfloat16 if dtype_name in ('bfloat16', 'bf16') else torch.float16
+                )
             self._st_model = SentenceTransformer(
                 self.model,
                 trust_remote_code=True,
                 local_files_only=cached,
+                model_kwargs=model_kwargs or None,
             )
             self._st_model.max_seq_length = 512
         return self._st_model
@@ -335,6 +343,10 @@ class EmbeddingEngine:
             print("  All embeddings cached, nothing to generate")
             return entries
 
+        # Sort pending entries by text length so batches have uniform sequence length
+        # and avoid padding 63 short abstracts to one 512-token outlier; caller's
+        # `entries` list order is untouched because we mutate entry.embedding in place.
+        needs_embedding.sort(key=lambda e: len(e.text))
         total = len(needs_embedding)
         print(f"  Generating {total} new embeddings (batch_size={self.batch_size})...")
 

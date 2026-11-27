@@ -516,3 +516,23 @@ def test_lane_that_cannot_keep_a_record_still_reads(tmp_path, monkeypatch):
     entries, _, _ = open_generation(tmp_path)
     assert [entry.id for entry in entries] == ["a-1", "a-2"]
     assert list((tmp_path / "quick").iterdir()) == []
+
+
+def test_write_generation_validates_once_and_standalone_activate_still_validates(tmp_path, monkeypatch):
+    """write_generation used to validate staging, then again inside activate_generation,
+    and a third time on return (re-hashing 2.2 GB and parsing 505K rows 3x)."""
+    calls = []
+    real = generation_module.validate_generation
+    monkeypatch.setattr(
+        generation_module, "validate_generation",
+        lambda *args, **kwargs: (calls.append(args[0].name), real(*args, **kwargs))[1],
+    )
+    gen = _write(tmp_path, "g1", activate=True)
+    assert calls == ["g1.building"]
+    assert gen.path == tmp_path / "generations" / "g1"
+    assert (tmp_path / "quick" / "g1.npz").exists()
+
+    # Standalone activate_generation must still validate independently.
+    calls.clear()
+    activate_generation(tmp_path, "g1")
+    assert calls == ["g1"]

@@ -846,3 +846,46 @@ def test_generation_search_options_that_walk_entries_still_work(tmp_path):
     for option in options:
         assert on_demand.search(queries[0], **option) == whole.search(queries[0], **option)
     assert on_demand.entries.loaded
+
+
+def test_dense_scores_reused_across_buckets_for_same_query(tmp_path):
+    """Multi-bucket searches for the same query encode once and reuse dense scores."""
+    on_demand, _, queries = _generation_engines(tmp_path, rows=60)
+    calls = []
+    qvec = np.array([1.0] + [0.0] * 7, dtype=np.float32)
+
+    def encode(q):
+        calls.append(q)
+        return qvec
+
+    on_demand._encode_query = encode
+    r_a = on_demand.search(queries[0], sources={'a'}, hybrid=True, any_term=True)
+    r_b = on_demand.search(queries[0], sources={'b'}, hybrid=True, any_term=True)
+    r_c = on_demand.search(queries[0], sources={'c'}, hybrid=True, any_term=True)
+    assert calls == [queries[0]]
+    assert all(r['source'] == 'a' for r in r_a)
+    assert all(r['source'] == 'b' for r in r_b)
+    assert all(r['source'] == 'c' for r in r_c)
+
+    r_pos = on_demand.search(queries[0], sources={'a'}, hybrid=False)
+    assert calls == [queries[0]]
+
+    # Reassigning _encode_query invalidates the cache immediately.
+    on_demand._encode_query = lambda q: -qvec
+    r_neg = on_demand.search(queries[0], sources={'a'}, hybrid=False)
+    assert [r['id'] for r in r_neg] != [r['id'] for r in r_pos]
+
+
+def test_bm25_source_pushdown_survives_porter_stem_collision(tmp_path):
+    """Under Porter stemming, source='bookmark' and source='bookmarks' share a stem.
+    Pushing source into FTS5 MUST NOT starve exact source='bookmark' hits when 300
+    higher-ranked 'bookmarks' rows also match the stem."""
+    data = [{'id': f'plural{i}', 'text': 'policy gradient clipping trust region', 'source': 'bookmarks'}
+            for i in range(300)]
+    data.append({'id': 'exact_target', 'text': 'policy gradient clipping', 'source': 'bookmark'})
+    path = _make_index(data, tmp_path)
+    engine = SearchEngine(path)
+    engine._encode_query = lambda q: np.ones(4, dtype=np.float32) / 2.0
+    results = engine.search('policy gradient', hybrid=True, any_term=True, sources={'bookmark'}, top_k=5, provenance=True)
+    assert [r['id'] for r in results] == ['exact_target']
+    assert results[0]['provenance']['bm25_rank'] == 0
