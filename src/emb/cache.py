@@ -6,10 +6,21 @@ Two files on disk:
 """
 
 import json
+import os
 import numpy as np
 from pathlib import Path
 from typing import Optional, Dict, List
 from datetime import datetime
+
+
+def _open_vectors(path: Path) -> np.ndarray:
+    """The cache's vectors, memory-mapped read-only when they are float32: file-backed pages
+    the OS can drop under memory pressure, where a loaded copy (1.55 GB in frontier) had to
+    be swapped out. An empty or other-typed file is read whole."""
+    vectors = np.load(path, mmap_mode="r")
+    if vectors.dtype == np.float32 and len(vectors):
+        return vectors
+    return np.asarray(np.load(path), dtype=np.float32)
 
 
 class EmbeddingCache:
@@ -62,11 +73,32 @@ class EmbeddingCache:
         cache_dir = Path(cache_dir)
         cache_dir.mkdir(parents=True, exist_ok=True)
 
-        self._consolidate()
-        arr = self._vectors if len(self._vectors) > 0 else np.empty((0, self.dim), dtype=np.float32)
-        np.save(cache_dir / "vectors.npy", arr)
+        # A new file renamed over the old one, filled block by block: the vectors are mapped
+        # from the old file (load), which truncating it in place would break, and joining them
+        # with the new rows first held the whole cache in memory once more (1.55 GB in frontier).
+        # The vectors go first: an index that names fewer rows than the file is still valid.
+        rows = len(self._vectors) + sum(len(a) for a in self._overflow)
+        path = cache_dir / "vectors.npy"
+        tmp = cache_dir / "vectors.npy.tmp"
+        if rows == 0:  # numpy maps no empty array
+            with open(tmp, "wb") as f:
+                np.save(f, np.empty((0, self.dim), dtype=np.float32))
+        else:
+            out = np.lib.format.open_memmap(tmp, mode="w+", dtype=np.float32, shape=(rows, self.dim))
+            at = 0
+            for part in [self._vectors, *self._overflow]:
+                for i in range(0, len(part), 65536):
+                    block = part[i:i + 65536]
+                    out[at:at + len(block)] = block
+                    at += len(block)
+            out.flush()
+            del out
+        os.replace(tmp, path)
+        self._vectors = _open_vectors(path)
+        self._overflow.clear()
 
-        with open(cache_dir / "index.json", "w") as f:
+        tmp_index = cache_dir / "index.json.tmp"
+        with open(tmp_index, "w") as f:
             json.dump(
                 {
                     "dim": self.dim,
@@ -76,6 +108,7 @@ class EmbeddingCache:
                 },
                 f,
             )
+        os.replace(tmp_index, cache_dir / "index.json")
 
     @classmethod
     def load(cls, cache_dir: Path, dim: int) -> "EmbeddingCache":
@@ -103,8 +136,7 @@ class EmbeddingCache:
                 )
                 return cache
 
-            vectors = np.load(vec_path)
-            cache._vectors = vectors.astype(np.float32)
+            cache._vectors = _open_vectors(vec_path)
             cache.hash_to_idx = {
                 h: int(i) for h, i in idx_data["hashes"].items()
             }

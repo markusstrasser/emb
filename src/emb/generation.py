@@ -146,6 +146,23 @@ def _sha256_bytes(value: bytes) -> str:
     return hashlib.sha256(value).hexdigest()
 
 
+def _all_finite(array: np.ndarray, rows: int = 65536) -> bool:
+    """np.isfinite(array).all() by blocks of rows: a whole-matrix mask is a quarter of the
+    matrix again, and a memory-mapped one is read a block at a time."""
+    return all(np.isfinite(array[i:i + rows]).all() for i in range(0, len(array), rows))
+
+
+def _ordered_digest(raw_entries: Sequence[Mapping[str, Any]]) -> str:
+    """SHA-256 of _canonical_json(list(raw_entries)) without building it: a list's JSON is
+    its items' joined by commas in brackets. Whole, it held another copy of every entry
+    (about 800 MB for frontier's 505,000 on 2026-11-27)."""
+    digest = hashlib.sha256(b"[")
+    for i, raw in enumerate(raw_entries):
+        digest.update(b"," + _canonical_json(raw) if i else _canonical_json(raw))
+    digest.update(b"]")
+    return digest.hexdigest()
+
+
 def _sha256_file(path: Path) -> str:
     digest = hashlib.sha256()
     with path.open("rb") as handle:
@@ -331,14 +348,22 @@ def _load_manifest(
     return manifest, manifest_bytes
 
 
-def _load_jsonl(path: Path) -> list[dict[str, Any]]:
+def _jsonl_lines(path: Path):
+    """The file's lines as bytes.splitlines() gives them, read line by line: whole, the file
+    and its split copy were held at once (1.5 GB for a 775 MB file). Splitting each
+    newline-ended line again keeps splitlines' other breaks (a lone \\r)."""
     try:
-        raw_bytes = path.read_bytes()
+        handle = path.open("rb")
     except FileNotFoundError as exc:
         raise EntryValidationError(f"missing {path}") from exc
-    raw_lines = raw_bytes.splitlines()
+    with handle:
+        for chunk in handle:
+            yield from chunk.splitlines()
+
+
+def _load_jsonl(path: Path) -> list[dict[str, Any]]:
     rows: list[dict[str, Any]] = []
-    for row_number, line in enumerate(raw_lines, start=1):
+    for row_number, line in enumerate(_jsonl_lines(path), start=1):
         if not line.strip():
             raise EntryValidationError(f"blank JSONL row {row_number}")
         try:
@@ -421,7 +446,7 @@ def validate_generation(
         )
     if manifest.get("stable_id_digest") != _sha256_bytes(_canonical_json(sorted(ids))):
         raise PayloadDigestMismatchError("stable ID digest mismatch")
-    if manifest.get("ordered_entry_digest") != _sha256_bytes(_canonical_json(raw_entries)):
+    if manifest.get("ordered_entry_digest") != _ordered_digest(raw_entries):
         raise PayloadDigestMismatchError("ordered entry digest mismatch")
 
     sources = manifest.get("sources")
@@ -462,7 +487,7 @@ def validate_generation(
         raise EmbeddingValidationError(
             f"embedding dtype mismatch: manifest={expected_dtype!r}, file={array.dtype}"
         )
-    if not np.isfinite(array).all():
+    if not _all_finite(array):
         raise EmbeddingValidationError("embeddings contain NaN or infinite values")
 
     recipes_value = manifest.get("recipes")
@@ -900,7 +925,7 @@ def write_generation(
     if not np.issubdtype(matrix.dtype, np.number):
         raise EmbeddingValidationError(f"embeddings must be numeric, got {matrix.dtype}")
     matrix = np.asarray(matrix, dtype=np.float32)
-    if not np.isfinite(matrix).all():
+    if not _all_finite(matrix):
         raise EmbeddingValidationError("embeddings contain NaN or infinite values")
     dimension = int(matrix.shape[1])
     normalized_recipes = _validate_recipes(
@@ -969,7 +994,7 @@ def write_generation(
         "sources": sources,
         "source_manifest_digest": _sha256_bytes(_canonical_json(sources)),
         "stable_id_digest": _sha256_bytes(_canonical_json(sorted(ids))),
-        "ordered_entry_digest": _sha256_bytes(_canonical_json(raw_entries)),
+        "ordered_entry_digest": _ordered_digest(raw_entries),
         "files": {
             "entries.jsonl": {"sha256": _sha256_file(entries_path)},
             "embeddings.npy": {"sha256": _sha256_file(embeddings_path)},
@@ -990,7 +1015,9 @@ def write_generation(
         _fsync_file(handle)
     _fsync_directory(staging_path)
 
-    validate_generation(staging_path, mmap=False)
+    # memory-mapped: every page is still read (digests, finiteness), and the caller's matrix
+    # is not loaded a second time beside it
+    validate_generation(staging_path, mmap=True)
     os.replace(staging_path, target_path)
     _fsync_directory(generations_path)
     if activate:

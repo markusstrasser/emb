@@ -67,3 +67,29 @@ def test_roundtrip_many_entries(tmp_path):
     loaded = EmbeddingCache.load(cache_dir, dim=8)
     assert len(loaded) == 100
     assert loaded.get("hash_50") == [50.0] * 8
+
+
+def test_a_mapped_cache_saves_over_its_own_file_and_keeps_every_row(tmp_path):
+    """Loaded, the vectors are mapped from vectors.npy; a checkpoint writes that same path.
+    Truncating it in place would break the mapped rows: the save renames a new file over it."""
+    import numpy as np
+
+    cache = EmbeddingCache(dim=3)
+    for i in range(5):
+        cache.put(f"h{i}", [float(i), 1.0, 2.0])
+    cache.save(tmp_path)
+    loaded = EmbeddingCache.load(tmp_path, dim=3)
+    assert isinstance(loaded._vectors, np.memmap), "file-backed, not a copy"
+    loaded.put("new", [9.0, 9.0, 9.0])
+    loaded.save(tmp_path)  # over the file it maps
+    loaded.put("newer", [8.0, 8.0, 8.0])
+    loaded.save(tmp_path)
+    again = EmbeddingCache.load(tmp_path, dim=3)
+    assert len(again) == 7 and not list(tmp_path.glob("*.tmp"))
+    assert [again.get(f"h{i}") for i in range(5)] == [[float(i), 1.0, 2.0] for i in range(5)]
+    assert again.get("new") == [9.0, 9.0, 9.0] and again.get("newer") == [8.0, 8.0, 8.0]
+
+
+def test_an_empty_cache_saves_and_loads(tmp_path):
+    EmbeddingCache(dim=3).save(tmp_path)
+    assert len(EmbeddingCache.load(tmp_path, dim=3)) == 0

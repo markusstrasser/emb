@@ -394,3 +394,41 @@ class EmbeddingEngine:
 
         print(f"  Done: {total} embeddings in {elapsed:.1f}s ({total/max(elapsed,0.01):.1f}/s)")
         return entries
+
+    def embed_matrix(
+        self,
+        entries: List[Entry],
+        cache: EmbeddingCache,
+        checkpoint_dir: Optional[Path] = None,
+        checkpoint_interval: int = 256,
+        checkpoint_seconds: float = 60.0,
+    ) -> np.ndarray:
+        """The (len(entries), dim) float32 matrix of the entries' vectors, in their order.
+        Embeds only the texts the cache lacks (through embed_entries, with its checkpoints
+        and Ctrl+C handling) and leaves no vector on an entry: the matrix is one copy of the
+        cache's rows by index. Stacking a vector held by every entry cost two more copies of
+        the whole index: about 8 GB at peak for 505,000 entries in frontier on 2026-11-27,
+        when a build added a few hundred."""
+        rows = np.empty(len(entries), dtype=np.int64)
+        missing: List[Entry] = []
+        for i, entry in enumerate(entries):
+            entry.content_hash = compute_content_hash(entry.text)
+            row = cache.hash_to_idx.get(entry.content_hash)
+            if row is None:
+                missing.append(entry)
+                rows[i] = -1
+            else:
+                rows[i] = row
+        print(f"  Reusing {len(entries) - len(missing)} cached embeddings")
+        if missing:
+            self.embed_entries(missing, cache=cache, checkpoint_dir=checkpoint_dir,
+                               checkpoint_interval=checkpoint_interval,
+                               checkpoint_seconds=checkpoint_seconds)
+            for entry in missing:
+                entry.embedding = None
+            for i in np.flatnonzero(rows < 0):
+                rows[i] = cache.hash_to_idx[entries[i].content_hash]
+        cache._consolidate()
+        if len(entries) == 0:
+            return np.empty((0, self.dim), dtype=np.float32)
+        return cache._vectors[rows]

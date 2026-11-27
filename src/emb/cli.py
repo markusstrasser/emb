@@ -83,13 +83,14 @@ def embed(
         if len(cache):
             console.print(f"  Cache: {len(cache)} existing embeddings")
 
-    # Embed
-    entries = engine.embed_entries(entries, cache=cache, checkpoint_dir=cache_dir)
+    # Embed what the cache lacks; the matrix is one copy of the cache's rows, and the cache
+    # goes before the generation is written
+    embeddings = engine.embed_matrix(entries, cache=cache, checkpoint_dir=cache_dir)
+    del cache
 
     from datetime import datetime, timezone
     import subprocess
     from emb.generation import default_text_recipe, write_generation
-    embeddings = np.array([e.embedding for e in entries], dtype=np.float32)
     generation_id = generation_id or datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S.%fZ")
 
     def git_head(path: Path) -> Optional[str]:

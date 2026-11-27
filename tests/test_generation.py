@@ -122,6 +122,14 @@ def test_write_read_and_manifest_is_sole_authority(tmp_path):
     }
 
 
+def test_ordered_digest_is_the_whole_list_json_digest():
+    """Streamed, the digest must stay the one every existing manifest carries."""
+    rows = [{"id": "a", "text": "é ünïcode", "metadata": {"z": 1, "a": [1, 2]}}, {"id": "b", "text": ""}, {"id": "c"}]
+    for case in (rows, rows[:1], []):
+        expected = hashlib.sha256(json.dumps(case, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+        assert generation_module._ordered_digest(case) == expected
+
+
 def test_vectors_are_stored_once(tmp_path):
     vectors = _vectors()
     entries = _entries()
